@@ -1,0 +1,384 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build IPA
+        id: build
+        continue-on-error: true
+        shell: bash --noprofile --norc -e {0}
+        run: |
+          mkdir -p _logs
+          exec > >(tee "_logs/build.log") 2>&1
+          set -e
+
+          WS="$PWD"
+          SRC="$WS/_src"
+          LAST_LOG=""
+
+          say()  { echo ""; echo "== $*"; }
+          note() { echo "   $*"; }
+          die()  { echo ""; echo "!! LOI: $*"; exit 1; }
+
+          RC=0
+          run_capture() {
+            local out
+            out=$(mktemp)
+            set +e
+            "$@" 2>&1 | tee "$out"
+            RC=${PIPESTATUS[0]}
+            set -e
+            LAST_LOG="$out"
+            return 0
+          }
+
+          # Nang iOS deployment target len muc Xcode doi hoi (parse tu log loi)
+          bump_ios_min() {
+            local T="$1"
+            note "nang iOS deployment target len $T"
+            T="$T" python3 - "$WS" <<'PY' || true
+          import os, re, sys, pathlib
+          T = os.environ["T"]; root = sys.argv[1]; n = 0
+          for p in pathlib.Path(root).rglob("*"):
+              s = str(p)
+              if "/Pods/" in s or not p.is_file():
+                  continue
+              if not (p.name.endswith(".pbxproj") or p.name.endswith(".xcconfig") or p.name == "Podfile" or p.name in ("Info.plist", "AppFrameworkInfo.plist")):
+                  continue
+              try:
+                  t0 = p.read_text(errors="ignore")
+              except Exception:
+                  continue
+              t = re.sub(r"(IPHONEOS_DEPLOYMENT_TARGET\s*=\s*)[0-9][0-9.]*;", lambda m: m.group(1) + T + ";", t0)
+              t = re.sub(r"(IPHONEOS_DEPLOYMENT_TARGET\s*=\s*)[\"'][0-9.]+[\"']", lambda m: m.group(1) + '"' + T + '"', t)
+              t = re.sub(r"(platform\s+:ios\s*,\s*)[\"'][0-9.]+[\"']", lambda m: m.group(1) + "'" + T + "'", t)
+              t = re.sub(r"(<key>MinimumOSVersion</key>\s*<string>)[0-9.]+(</string>)", lambda m: m.group(1) + T + m.group(2), t)
+              if t != t0:
+                  try:
+                      p.write_text(t)
+                      n += 1
+                  except Exception:
+                      pass
+          print("   sua %d file -> %s" % (n, T))
+          PY
+          }
+
+          plugin_min_ios() {
+            python3 - <<'PY' 2>/dev/null || true
+          import pathlib, re, os
+          best = ""
+          roots = [os.path.expanduser("~/.pub-cache"), "/tmp/cap", os.getcwd()]
+          for r in roots:
+              if not os.path.isdir(r):
+                  continue
+              for p in pathlib.Path(r).rglob("*.podspec"):
+                  try:
+                      t = p.read_text(errors="ignore")
+                  except Exception:
+                      continue
+                  for m in re.finditer(r"platform\s*=\s*:ios\s*,\s*['\"]([0-9]+\.[0-9]+)", t):
+                      v = m.group(1)
+                      if not best or tuple(map(int, v.split("."))) > tuple(map(int, best.split("."))):
+                          best = v
+          print(best)
+          PY
+          }
+
+          # Tim muc iOS toi thieu Xcode doi hoi trong log, tra ve "" neu khong thay
+          needed_ios_min() {
+            local f="$1"
+            [ -f "$f" ] || { echo ""; return 0; }
+            local t
+            t=$(grep -oE 'supported deployment target versions is [0-9]+(\.[0-9]+)*' "$f" | head -n1 | grep -oE '[0-9]+(\.[0-9]+)*' || true)
+            if [ -z "$t" ]; then
+              if grep -q "requires a higher minimum iOS deployment version" "$f"; then
+                t=$(plugin_min_ios | tail -n1)
+              fi
+            fi
+            echo "$t"
+          }
+
+          say "[1/6] GIAI NEN SOURCE"
+          rm -rf "$SRC" "$WS/_out" "$WS/App.ipa"
+          mkdir -p "$SRC"
+          zcount=0
+          for z in "$WS"/*.zip; do
+            [ -e "$z" ] || continue
+            note "zip: $(basename "$z") ($(du -h "$z" | cut -f1))"
+            unzip -o -q "$z" -d "$SRC" || die "Khong giai nen duoc $(basename "$z") - file zip bi hong."
+            zcount=$((zcount + 1))
+          done
+          if [ "$zcount" -eq 0 ]; then
+            note "khong co zip -> dung source co san trong repo"
+            rsync -a --exclude _src --exclude _logs --exclude .git --exclude node_modules --exclude _out ./ "$SRC"/
+          fi
+          rm -rf "$SRC/__MACOSX" "$SRC/.DS_Store"
+          for z in "$SRC"/*.zip; do
+            [ -e "$z" ] || continue
+            note "zip long ben trong -> giai nen tiep"
+            unzip -o -q "$z" -d "$SRC" || true
+            rm -f "$z"
+          done
+          [ -n "$(ls -A "$SRC" 2>/dev/null)" ] || die "Khong co file nao trong zip. Zip lai thu muc project roi thu lai."
+
+          say "[2/6] NHAN DIEN PROJECT"
+          PUB=$(find "$SRC" -maxdepth 8 -name pubspec.yaml -not -path '*/Pods/*' 2>/dev/null | head -n1)
+          XW=$(find "$SRC" -maxdepth 8 -name '*.xcworkspace' -not -path '*/Pods/*' -not -path '*project.xcworkspace*' 2>/dev/null | head -n1)
+          XP=$(find "$SRC" -maxdepth 8 -name '*.xcodeproj' -not -path '*/Pods/*' 2>/dev/null | head -n1)
+          APP0=$(find "$SRC" -maxdepth 8 -name '*.app' -type d -not -path '*/Pods/*' 2>/dev/null | head -n1)
+          WEB=$(find "$SRC" -maxdepth 5 -name index.html -not -path '*/node_modules/*' -not -path '*/Pods/*' 2>/dev/null | head -n1)
+
+          echo "----- cay thu muc (3 cap) -----"
+          find "$SRC" -maxdepth 3 -not -path '*/.git/*' -not -path '*/node_modules/*' | head -n 60
+
+          KIND=""; ROOT=""
+          if [ -n "$PUB" ]; then KIND=flutter; ROOT=$(dirname "$PUB")
+          elif [ -n "$XW" ]; then KIND=xcworkspace; ROOT="$XW"
+          elif [ -n "$XP" ]; then KIND=xcodeproj; ROOT="$XP"
+          elif [ -n "$APP0" ]; then KIND=app; ROOT="$APP0"
+          elif [ -n "$WEB" ]; then KIND=web; ROOT=$(dirname "$WEB")
+          else
+            die "Khong nhan dien duoc project. Zip can co: pubspec.yaml (Flutter), *.xcodeproj / *.xcworkspace (Xcode), file .app, hoac index.html (web)."
+          fi
+          note "nhan dang: $KIND"
+          note "goc: $ROOT"
+
+          APP_PATH=""
+
+          if [ "$KIND" = "flutter" ]; then
+            say "[3/6] FLUTTER"
+            cd "$ROOT"
+            NAME=$(sed -n 's/^name:[[:space:]]*//p' pubspec.yaml | head -n1 | tr -d '\r"'"'"' ')
+            NAME=$(echo "$NAME" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_')
+            [ -n "$NAME" ] || NAME=runnerapp
+            note "ten package: $NAME"
+            flutter --version | head -n2
+            run_capture flutter pub get; [ "$RC" -eq 0 ] || die "flutter pub get that bai - kiem tra pubspec.yaml / dependency."
+            if [ ! -d ios ]; then
+              note "chua co thu muc ios -> tu tao"
+              run_capture flutter create --platforms=ios --org com.ipaforge --project-name "$NAME" .; [ "$RC" -eq 0 ] || die "flutter create ios that bai."
+            fi
+            if [ -f tools/prepare_ios.py ]; then
+              note "patch Info.plist + bundle id"
+              run_capture python3 tools/prepare_ios.py; [ "$RC" -eq 0 ] || note "prepare_ios.py loi - van thu build tiep"
+            fi
+            run_capture flutter build ios --release --no-codesign
+            if [ "$RC" -ne 0 ]; then
+              MIN=$(needed_ios_min "$LAST_LOG")
+              if [ -n "$MIN" ]; then
+                bump_ios_min "$MIN"
+                ( cd ios && rm -rf Pods Podfile.lock )
+                run_capture flutter pub get
+                run_capture flutter build ios --release --no-codesign
+                [ "$RC" -eq 0 ] || die "flutter build ios van loi - xem log phia tren."
+              else
+                die "flutter build ios loi - xem log phia tren (thuong la thieu file, thieu dependency, hoac code loi)."
+              fi
+            fi
+            APP_PATH="$PWD/build/ios/iphoneos/Runner.app"
+            if [ ! -d "$APP_PATH" ]; then
+              APP_PATH=$(find "$PWD/build/ios" -maxdepth 3 -name '*.app' -type d 2>/dev/null | head -n1)
+            fi
+          elif [ "$KIND" = "xcworkspace" ] || [ "$KIND" = "xcodeproj" ]; then
+            say "[3/6] XCODE PROJECT"
+            WORKDIR=$(cd "$(dirname "$ROOT")" && pwd)
+            cd "$WORKDIR"
+            if [ -f Podfile ]; then
+              if [ ! -d Pods ] || [ ! -f Podfile.lock ]; then
+                note "co Podfile nhung thieu Pods -> pod install"
+                run_capture pod install --repo-update
+                [ "$RC" -eq 0 ] || { run_capture pod install; [ "$RC" -eq 0 ] || note "pod install loi, van thu build"; }
+              else
+                run_capture pod install; [ "$RC" -eq 0 ] || note "pod install loi, van thu build"
+              fi
+            fi
+            RT="$ROOT"
+            FLAG=-project
+            if [ "$KIND" = "xcworkspace" ]; then FLAG=-workspace; elif [ -n "$(ls -d *.xcworkspace 2>/dev/null | head -n1)" ]; then FLAG=-workspace; RT=$(ls -d *.xcworkspace | head -n1); fi
+            [ -e "$RT" ] || die "Khong tim thay $RT"
+            note "build bang $FLAG $RT"
+            run_capture xcodebuild -list -json $FLAG "$RT"; [ "$RC" -eq 0 ] || die "Khong doc duoc project ($FLAG $RT)."
+            python3 - "$LAST_LOG" > /tmp/schemes.txt <<'PY' || true
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception:
+              sys.exit(0)
+          p = list(d.values())[0] if d else {}
+          s = p.get("schemes") or []
+          main = [x for x in s if not x.startswith("Pods")]
+          print("\n".join(main or s))
+          PY
+            SCHEMES=$(cat /tmp/schemes.txt 2>/dev/null || true)
+            [ -n "$SCHEMES" ] || die "Project khong co scheme nao de build."
+            note "scheme: $(echo "$SCHEMES" | tr '\n' ' ')"
+            built=0; tries=0
+            for S in $SCHEMES; do
+              tries=$((tries + 1))
+              [ "$tries" -le 3 ] || break
+              note "-> build scheme $S"
+              run_capture xcodebuild $FLAG "$RT" -scheme "$S" -configuration Release -sdk iphoneos \
+                -destination 'generic/platform=iOS' -derivedDataPath "$WS/_dd" \
+                CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+                PROVISIONING_PROFILE_SPECIFIER="" build
+              rc=$RC
+              if [ "$rc" -ne 0 ]; then
+                MIN=$(needed_ios_min "$LAST_LOG")
+                if [ -n "$MIN" ]; then
+                  bump_ios_min "$MIN"
+                  if [ -f Podfile ]; then run_capture pod install; fi
+                  note "-> build lai scheme $S sau khi nang target"
+                  run_capture xcodebuild $FLAG "$RT" -scheme "$S" -configuration Release -sdk iphoneos \
+                    -destination 'generic/platform=iOS' -derivedDataPath "$WS/_dd" \
+                    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+                    PROVISIONING_PROFILE_SPECIFIER="" build
+                  rc=$RC
+                fi
+              fi
+              if [ "$rc" -eq 0 ]; then built=1; break; fi
+              note "scheme $S loi (ma $rc)"
+            done
+            [ "$built" = "1" ] || die "xcodebuild that bai voi moi scheme - xem loi trong log (thieu file, sai cau hinh, hoac thieu Pods)."
+            APP_PATH=$(find "$WS/_dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n1)
+          elif [ "$KIND" = "app" ]; then
+            say "[3/6] DUNG .APP CO SAN"
+            APP_PATH="$ROOT"
+          else
+            say "[3/6] WEB PROJECT -> BOC WEBVIEW"
+            WEBDIR=$(cd "$ROOT" && pwd)
+            cd "$WEBDIR"
+            DIST=""
+            if [ -f package.json ]; then
+              if grep -qE '"(build|build:prod|prod)"[[:space:]]*:' package.json; then
+                note "co package.json -> cai dependency + build web"
+                run_capture npm install --no-audit --no-fund; [ "$RC" -eq 0 ] || die "npm install loi."
+                run_capture npm run build; [ "$RC" -eq 0 ] || die "npm run build loi - sua web truoc da."
+                for d in dist build out public; do
+                  if [ -f "$WEBDIR/$d/index.html" ]; then DIST="$WEBDIR/$d"; break; fi
+                done
+              fi
+            fi
+            [ -n "$DIST" ] || DIST="$WEBDIR"
+            note "web goc: $DIST"
+            [ -f "$DIST/index.html" ] || die "Khong thay index.html trong web build ra."
+
+            BUNDLE="com.ipaforge."$(basename "$WS" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-24)
+            [ -n "$BUNDLE" ] || BUNDLE="com.ipaforge.app"
+            rm -rf /tmp/cap && mkdir -p /tmp/cap/www
+            rsync -a --exclude node_modules --exclude .git --exclude Pods --exclude '.DS_Store' "$DIST"/ /tmp/cap/www/
+            cd /tmp/cap
+            npm init -y >/dev/null 2>&1 || true
+            run_capture npm i --no-audit --no-fund @capacitor/core @capacitor/cli @capacitor/ios; [ "$RC" -eq 0 ] || die "Cai Capacitor loi."
+            run_capture npx cap init "IPA Forge" "$BUNDLE" --web-dir=www; [ "$RC" -eq 0 ] || die "Khoi tao Capacitor loi."
+            run_capture npx cap add ios; [ "$RC" -eq 0 ] || die "Them platform iOS loi."
+            run_capture npx cap sync ios
+            RTD="ios/App/App.xcworkspace"
+            XFLAG=-workspace
+            if [ ! -e "$RTD" ]; then RTD="ios/App/App.xcodeproj"; XFLAG=-project; fi
+            [ -e "$RTD" ] || die "Capacitor khong sinh ra project iOS."
+            run_capture xcodebuild $XFLAG "$RTD" -scheme App -configuration Release -sdk iphoneos \
+              -destination 'generic/platform=iOS' -derivedDataPath "/tmp/cap/_dd" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              PROVISIONING_PROFILE_SPECIFIER="" build
+            rc=$RC
+            if [ "$rc" -ne 0 ]; then
+              MIN=$(needed_ios_min "$LAST_LOG")
+              [ -n "$MIN" ] || MIN=15.0
+              bump_ios_min "$MIN"
+              run_capture xcodebuild $XFLAG "$RTD" -scheme App -configuration Release -sdk iphoneos \
+                -destination 'generic/platform=iOS' -derivedDataPath "/tmp/cap/_dd" \
+                CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+                PROVISIONING_PROFILE_SPECIFIER="" build
+              rc=$RC
+            fi
+            [ "$rc" -eq 0 ] || die "Build app WebView that bai - xem log."
+            APP_PATH=$(find /tmp/cap/_dd/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n1)
+          fi
+
+          say "[5/6] DONG GOI IPA"
+          cd "$WS"
+          [ -n "$APP_PATH" ] || die "Khong tim thay file .app sau khi build."
+          [ -d "$APP_PATH" ] || die "Khong thay thu muc app: $APP_PATH"
+          note "app: $APP_PATH"
+          rm -rf "$WS/_out"
+          mkdir -p "$WS/_out/Payload"
+          cp -R "$APP_PATH" "$WS/_out/Payload/"
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$WS/_out/Payload/"*.app/Info.plist 2>/dev/null || echo "?")
+          note "bundle id: $BID"
+          ( cd "$WS/_out" && zip -qry "$WS/App.ipa" Payload )
+          [ -f "$WS/App.ipa" ] || die "Dong goi IPA that bai."
+          ls -lh "$WS/App.ipa"
+          unzip -l "$WS/App.ipa" | head -n 12 || true
+
+          say "[6/6] XONG - App.ipa da san sang"
+          echo "KIND=$KIND" > "$WS/_logs/summary.txt"
+          echo "APP=$APP_PATH" >> "$WS/_logs/summary.txt"
+          echo "BUNDLE=$BID" >> "$WS/_logs/summary.txt"
+          echo "SIZE=$(du -h "$WS/App.ipa" | cut -f1)" >> "$WS/_logs/summary.txt"
+
+      - name: Luu log + trang thai vao repo
+        if: always()
+        shell: bash --noprofile --norc -e {0}
+        run: |
+          mkdir -p _logs
+          if [ -f _logs/build.log ]; then tail -n 600 _logs/build.log > _logs/build.log.tmp && mv _logs/build.log.tmp _logs/build.log; fi
+          {
+            echo "run=${{ github.run_number }}"
+            echo "ok=${{ steps.build.outcome == 'success' }}"
+            echo "outcome=${{ steps.build.outcome }}"
+            echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > _logs/status.txt
+          git config user.name "ipaforge"
+          git config user.email "ipaforge@users.noreply.github.com"
+          git add -f _logs
+          git commit -m "log: build ${{ github.run_number }} [skip ci]" || true
+          git push origin "HEAD:${{ github.ref_name }}" || true
+
+      - name: Dung lai neu build loi
+        if: steps.build.outcome != 'success'
+        shell: bash --noprofile --norc -e {0}
+        run: |
+          echo "Build that bai. Log o _logs/build.log trong repo."
+          tail -n 40 _logs/build.log || true
+          exit 1
+
+      - name: Luu file IPA (du phong)
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-unsigned
+          path: App.ipa
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Tao Release de tai IPA
+        if: steps.build.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: IPA build ${{ github.run_number }}
+          body: "File .ipa chua ky (unsigned). Tai ve roi ky bang ESign / Sideloadly / Feather."
+          files: App.ipa
